@@ -9,13 +9,13 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(ROOT, "src", "chase17fix.m")
 OUT_DIR = os.path.join(ROOT, "packages")
 BIN = os.path.join(OUT_DIR, "chase17fix")
-DEB_PATH = os.path.join(OUT_DIR, "com.shalamand3r.chase17fix_1.0.0_iphoneos-arm64.deb")
+DEB_PATH = os.path.join(OUT_DIR, "com.shalamand3r.chase17fix_1.0.1_iphoneos-arm64.deb")
 
 CONTROL = """Package: com.shalamand3r.chase17fix
 Name: Chase17Fix
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
-Description: Keep Chase working on iOS 17.0-17.3.1
+Description: Keep Chase working on iOS 16.0+ (up to 17.3.1)
 Icon: https://github.com/shalamand3r/shalamand3r.github.io/blob/main/icons/chase17fix.png?raw=true
 SileoDepiction: https://raw.githubusercontent.com/shalamand3r/shalamand3r.github.io/refs/heads/main/depictions/chase17fix.json
 Maintainer: shalamand3r
@@ -29,9 +29,10 @@ POSTINST = """#!/bin/sh
 exit 0
 """
 
-POSTRM = """#!/bin/sh
+# Must be prerm: by the time postrm runs, dpkg has already deleted the binary.
+PRERM = """#!/bin/sh
 case "$1" in
-    remove|purge)
+    remove)
         /var/jb/usr/bin/chase17fix unlock || true
         ;;
 esac
@@ -94,7 +95,7 @@ def main():
         ("./", b"", 0o755, 0, 0, "root", "wheel", True),
         ("./control", control_full.encode("utf-8"), 0o644, 0, 0, "root", "wheel", False),
         ("./postinst", POSTINST.encode("utf-8"), 0o755, 0, 0, "root", "wheel", False),
-        ("./postrm", POSTRM.encode("utf-8"), 0o755, 0, 0, "root", "wheel", False),
+        ("./prerm", PRERM.encode("utf-8"), 0o755, 0, 0, "root", "wheel", False),
     ])
 
     data_tar = tar_bytes([

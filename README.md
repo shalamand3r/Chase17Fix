@@ -1,13 +1,13 @@
 # Chase17Fix 🏦
-### Keep Chase v4.750 working! (iOS 17.0-17.3.1)
+### Keep Chase v4.750 working! (iOS 16.0+)
 
-Nothing injects into Chase. On install (`postinst`), Chase17Fix edits Chase's cached version-check config and locks it read-only (`uchg`) so the iOS 17.4+ popup stops showing. Uninstalling (`postrm`) unlocks it.
+Nothing injects into Chase. On install (`postinst`), Chase17Fix edits Chase's cached version-check config and locks it read-only (`uchg`) so the iOS 17.4+ popup stops showing. Uninstalling (`prerm`) unlocks it.
 
 ---
 
 ## Compatibility
 
-Supports **rootless jailbreaks** on **iOS 17.0-17.3.1**. Tested on **iOS 17.0 with Dopamine**; iOS 17.0.1-17.3.1 is untested.
+Supports **rootless jailbreaks** on **iOS 16.0+** (up to 17.3.1). Tested on **iOS 17.0 with Dopamine**; iOS 16.x and 17.0.1-17.3.1 are untested.
 
 Download from **[Releases](https://github.com/shalamand3r/Chase17Fix/releases)** or **[Add my Sileo Repo](https://shalamand3r.github.io)**
 
@@ -30,7 +30,7 @@ On first launch, Chase downloads `mobileConfig_Chase_Prod.json` with `BlockOSVer
 1. Finds `com.chase`'s data container.
 2. Updates `Data.updateCheck` in `mobileConfig_Chase_Prod.json` and the matching `NSURLCache` response to allow iOS 16.0+.
 3. Sets both files read-only (`chmod 444`) and APFS immutable (`chflags uchg`) so Chase cannot overwrite them.
-4. Clears `UF_IMMUTABLE` cleanly on uninstall (`postrm`).
+4. Clears `UF_IMMUTABLE` cleanly on uninstall (`prerm`).
 
 ### CLI
 
@@ -47,7 +47,7 @@ sudo chase17fix unlock  # Remove UF_IMMUTABLE flag from Chase's cached MON confi
 python3 build_deb.py
 ```
 
-Outputs `packages/com.shalamand3r.chase17fix_1.0.0_iphoneos-arm64.deb`.
+Outputs `packages/com.shalamand3r.chase17fix_1.0.1_iphoneos-arm64.deb`.
 
 ---
 
