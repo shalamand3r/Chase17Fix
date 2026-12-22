@@ -52,7 +52,6 @@ Outputs `packages/com.shalamand3r.chase17fix_1.0.0_iphoneos-arm64.deb`.
 ---
 
 <p align="center">
-  <a href="https://github.com/shalamand3r/Chase17Fix/releases">
-    <img src="https://img.shields.io/github/downloads/shalamand3r/Chase17Fix/total?style=plastic&logo=github&label=Downloads&color=3675eb">
-  </a>
+  <a href="https://github.com/shalamand3r/Chase17Fix/releases"><img src="https://img.shields.io/github/downloads/shalamand3r/Chase17Fix/total?style=plastic&logo=github&label=Downloads&color=3675eb"></a>
+  <a href="https://ko-fi.com/shalamand3r"><img src="https://img.shields.io/badge/Support%20me-ff5e5b?style=plastic&logo=kofi&labelColor=555" alt="Support me on Ko-fi"></a>
 </p>
