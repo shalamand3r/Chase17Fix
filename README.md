@@ -1,5 +1,5 @@
 # Chase17Fix 🏦
-### Keep Chase v4.750 working! (iOS 16.0+)
+### Keep Chase v4.750 (the banking app) working! (iOS 16.0+)
 
 Nothing injects into Chase. On install (`postinst`), Chase17Fix edits Chase's cached version-check config and locks it read-only (`uchg`) so the iOS 17.4+ popup stops showing. Uninstalling (`prerm`) unlocks it.
 
