@@ -5,6 +5,15 @@ Nothing injects into Chase. On install (`postinst`), Chase17Fix edits Chase's ca
 
 ---
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="Chase17FixIconDark.png">
+    <img src="Chase17FixIconLight.png" width="280" alt="Chase17Fix icon" style="border-radius: 18px;">
+  </picture>
+</p>
+
+---
+
 ## Compatibility
 
 Supports **rootless jailbreaks** on **iOS 16.0+** (up to 17.3.1). Tested on **iOS 17.0 with Dopamine**; iOS 16.x and 17.0.1-17.3.1 are untested.
