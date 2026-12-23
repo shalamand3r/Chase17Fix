@@ -4,7 +4,6 @@
 # Python / OS / editor
 __pycache__/
 .DS_Store
-**/.DS_Store
 *.swp
 *.swo
 *.tmp

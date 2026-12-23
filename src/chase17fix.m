@@ -1,216 +1,274 @@
 #import <Foundation/Foundation.h>
+#include <errno.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+// In libSystem, but the iOS SDK ships no header for them.
+extern int proc_listallpids(void *buffer, int buffersize);
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+
+enum { kOK = 0, kFailed = 1, kUsage = 2, kNotReady = 3 };
+
+static NSString *const kConfigPath = @"Library/Caches/MON/mobileConfig_Chase_Prod.json";
+static NSString *const kResponseDir = @"Library/Caches/JPMobileNetworkPersistentCache/fsCachedData";
+
+#pragma mark - Chase
+
 static NSString *findChaseDataDir(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
     NSString *appsRoot = @"/var/mobile/Containers/Data/Application";
-    NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:appsRoot error:nil];
-    for (NSString *entry in dirs) {
-        NSString *metaPath = [[appsRoot stringByAppendingPathComponent:entry]
-            stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
-        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:metaPath];
-        if ([[plist objectForKey:@"MCMMetadataIdentifier"] isEqualToString:@"com.chase"]) {
-            return [appsRoot stringByAppendingPathComponent:entry];
-        }
+    for (NSString *entry in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:appsRoot error:nil]) {
+        NSString *dir = [appsRoot stringByAppendingPathComponent:entry];
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:
+            [dir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"]];
+        if ([plist[@"MCMMetadataIdentifier"] isEqual:@"com.chase"]) return dir;
     }
     return nil;
 }
 
-static void unlockFile(NSString *path, uid_t uid, gid_t gid) {
-    const char *cpath = [path fileSystemRepresentation];
-    chflags(cpath, 0);
-    chmod(cpath, 0644);
-    if (uid != (uid_t)-1) {
-        chown(cpath, uid, gid);
+// Chase could rewrite its config while we patch it, and keeps the old one in memory.
+static void closeChase(void) {
+    pid_t pids[4096];
+    int count = proc_listallpids(pids, sizeof(pids));
+    for (int i = 0; i < count; i++) {
+        char path[4096];
+        if (pids[i] <= 1 || proc_pidpath(pids[i], path, sizeof(path)) <= 0) continue;
+        NSString *bundle = [@(path) stringByDeletingLastPathComponent];
+        if (![bundle.pathExtension isEqualToString:@"app"]) continue;
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+            [bundle stringByAppendingPathComponent:@"Info.plist"]];
+        if (![info[@"CFBundleIdentifier"] isEqual:@"com.chase"]) continue;
+
+        if (kill(pids[i], SIGKILL) != 0) continue;
+        for (int n = 0; n < 20 && kill(pids[i], 0) == 0; n++) usleep(100000);
+        printf("Closed Chase\n");
     }
 }
 
-static void lockFile(NSString *path, uid_t uid, gid_t gid) {
-    const char *cpath = [path fileSystemRepresentation];
-    if (uid != (uid_t)-1) {
-        chown(cpath, uid, gid);
-    }
-    chmod(cpath, 0444);
-    chflags(cpath, UF_IMMUTABLE);
+#pragma mark - Files
+
+static BOOL isLocked(NSString *path) {
+    struct stat st;
+    return stat(path.fileSystemRepresentation, &st) == 0 && (st.st_flags & UF_IMMUTABLE);
 }
 
-static int cmdLock(void) {
-    NSString *chaseDir = findChaseDataDir();
-    if (!chaseDir) {
-        fprintf(stderr, "chase17fix: com.chase data container not found. Install Chase and open it once first.\n");
-        return 1;
-    }
+static BOOL reportErrno(const char *action, NSString *path) {
+    fprintf(stderr, "chase17fix: %s failed for %s: %s\n", action, path.fileSystemRepresentation, strerror(errno));
+    return NO;
+}
 
+static BOOL unlockFile(NSString *path) {
+    const char *p = path.fileSystemRepresentation;
+    if (chflags(p, 0) != 0) return reportErrno("chflags", path);
+    if (chmod(p, 0644) != 0) return reportErrno("chmod", path);
+    return YES;
+}
+
+static BOOL lockFile(NSString *path) {
+    const char *p = path.fileSystemRepresentation;
     struct passwd *pw = getpwnam("mobile");
-    uid_t uid = pw ? pw->pw_uid : (uid_t)-1;
-    gid_t gid = pw ? pw->pw_gid : (gid_t)-1;
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *mcPath = [chaseDir stringByAppendingPathComponent:@"Library/Caches/MON/mobileConfig_Chase_Prod.json"];
-    if (![fm fileExistsAtPath:mcPath]) {
-        fprintf(stderr, "chase17fix: %s not found. Open Chase once so it creates its config cache, then run `chase17fix lock`.\n",
-                [mcPath fileSystemRepresentation]);
-        return 1;
+    if (pw && chown(p, pw->pw_uid, pw->pw_gid) != 0) return reportErrno("chown", path);
+    if (chmod(p, 0444) != 0) return reportErrno("chmod", path);
+    if (chflags(p, UF_IMMUTABLE) != 0) return reportErrno("chflags", path);
+    if (!isLocked(path)) {
+        fprintf(stderr, "chase17fix: %s did not stay locked\n", p);
+        return NO;
     }
+    return YES;
+}
 
-    unlockFile(mcPath, uid, gid);
-
+// Takes finished contents, so the file is only unlocked for the write itself.
+static BOOL replaceAndLock(NSString *path, NSData *contents) {
+    BOOL wasLocked = isLocked(path);
+    if (!unlockFile(path)) {
+        if (wasLocked) lockFile(path);
+        return NO;
+    }
     NSError *err = nil;
-    NSData *raw = [NSData dataWithContentsOfFile:mcPath options:0 error:&err];
-    if (!raw) {
-        fprintf(stderr, "chase17fix: failed to read mobileConfig_Chase_Prod.json: %s\n",
-                err.localizedDescription.UTF8String);
-        return 1;
+    if (![contents writeToFile:path options:NSDataWritingAtomic error:&err]) {
+        fprintf(stderr, "chase17fix: failed to write %s: %s\n",
+                path.fileSystemRepresentation, err.localizedDescription.UTF8String);
+        if (wasLocked) lockFile(path);
+        return NO;
     }
+    return lockFile(path);
+}
 
-    NSMutableDictionary *outer = [NSJSONSerialization JSONObjectWithData:raw
-                                                                options:NSJSONReadingMutableContainers
-                                                                  error:&err];
-    if (![outer isKindOfClass:[NSMutableDictionary class]] || ![outer[@"dict"] isKindOfClass:[NSString class]]) {
-        fprintf(stderr, "chase17fix: unexpected format in mobileConfig_Chase_Prod.json\n");
-        return 1;
+#pragma mark - Config
+
+static NSDictionary *wantedUpdateCheck(void) {
+    return @{
+        @"BlockOSVersionsBelow": @"16.0",
+        @"NagOSVersionsBelow": @"16.0",
+        @"BlockVersionsAtOrBelow": @"1.0.0",
+        @"NagVersionsAtOrBelow": @"1.0.0",
+        @"DoNotBlockVersions": @[@"4.750", @"4.750.49644"],
+        @"DoNotNagVersions": @[@"4.750", @"4.750.49644"],
+    };
+}
+
+static id parseMutableJSON(NSData *data) {
+    if (!data) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+    return [obj isKindOfClass:[NSMutableDictionary class]] ? obj : nil;
+}
+
+// The config is JSON whose "dict" value is more JSON, base64-encoded.
+static NSMutableDictionary *readConfig(NSString *path, NSMutableDictionary **outerOut) {
+    NSMutableDictionary *outer = parseMutableJSON([NSData dataWithContentsOfFile:path]);
+    if (![outer[@"dict"] isKindOfClass:[NSString class]]) return nil;
+    if (outerOut) *outerOut = outer;
+    return parseMutableJSON([[NSData alloc] initWithBase64EncodedString:outer[@"dict"] options:0]);
+}
+
+static BOOL isConfigPatched(NSString *path) {
+    NSDictionary *data = readConfig(path, NULL)[@"Data"];
+    if (![data isKindOfClass:[NSDictionary class]]) return NO;
+    NSDictionary *check = data[@"updateCheck"];
+    if (![check isKindOfClass:[NSDictionary class]]) return NO;
+    NSDictionary *wanted = wantedUpdateCheck();
+    for (NSString *key in wanted) {
+        if (![check[key] isEqual:wanted[key]]) return NO;
     }
+    return YES;
+}
 
-    NSData *decoded = [[NSData alloc] initWithBase64EncodedString:outer[@"dict"] options:0];
-    if (!decoded) {
-        fprintf(stderr, "chase17fix: failed to base64-decode mobileConfig dict\n");
-        return 1;
-    }
-
-    NSMutableDictionary *inner = [NSJSONSerialization JSONObjectWithData:decoded
-                                                                options:NSJSONReadingMutableContainers
-                                                                  error:&err];
-    if (![inner isKindOfClass:[NSMutableDictionary class]]) {
-        fprintf(stderr, "chase17fix: failed to parse decoded mobileConfig JSON\n");
-        return 1;
+static BOOL patchConfig(NSString *path) {
+    NSMutableDictionary *outer = nil;
+    NSMutableDictionary *inner = readConfig(path, &outer);
+    if (!inner) {
+        fprintf(stderr, "chase17fix: could not read %s (unexpected format)\n", path.fileSystemRepresentation);
+        return NO;
     }
 
     inner[@"CacheDuration"] = @(52560000);
+    if (![inner[@"Data"] isKindOfClass:[NSMutableDictionary class]]) inner[@"Data"] = [NSMutableDictionary dictionary];
     NSMutableDictionary *data = inner[@"Data"];
-    if (![data isKindOfClass:[NSMutableDictionary class]]) {
-        data = [NSMutableDictionary dictionary];
-        inner[@"Data"] = data;
-    }
-    NSMutableDictionary *uc = data[@"updateCheck"];
-    if (![uc isKindOfClass:[NSMutableDictionary class]]) {
-        uc = [NSMutableDictionary dictionary];
-        data[@"updateCheck"] = uc;
-    }
-    uc[@"BlockOSVersionsBelow"] = @"16.0";
-    uc[@"NagOSVersionsBelow"] = @"16.0";
-    uc[@"BlockVersionsAtOrBelow"] = @"1.0.0";
-    uc[@"NagVersionsAtOrBelow"] = @"1.0.0";
-    uc[@"DoNotBlockVersions"] = @[@"4.750", @"4.750.49644"];
-    uc[@"DoNotNagVersions"] = @[@"4.750", @"4.750.49644"];
+    if (![data[@"updateCheck"] isKindOfClass:[NSMutableDictionary class]]) data[@"updateCheck"] = [NSMutableDictionary dictionary];
+    [data[@"updateCheck"] addEntriesFromDictionary:wantedUpdateCheck()];
 
-    NSData *reencodedJson = [NSJSONSerialization dataWithJSONObject:inner options:0 error:&err];
-    if (!reencodedJson) {
-        fprintf(stderr, "chase17fix: failed to serialize inner JSON: %s\n", err.localizedDescription.UTF8String);
-        return 1;
-    }
-    outer[@"dict"] = [reencodedJson base64EncodedStringWithOptions:0];
-
-    NSData *outData = [NSJSONSerialization dataWithJSONObject:outer options:0 error:&err];
-    if (!outData || ![outData writeToFile:mcPath options:NSDataWritingAtomic error:&err]) {
-        fprintf(stderr, "chase17fix: failed to write %s: %s\n",
-                [mcPath fileSystemRepresentation], err.localizedDescription.UTF8String);
-        return 1;
-    }
-
-    lockFile(mcPath, uid, gid);
-    printf("Locked %s (BlockOSVersionsBelow=16.0, UF_IMMUTABLE)\n", [mcPath fileSystemRepresentation]);
-
-    NSString *fsDir = [chaseDir stringByAppendingPathComponent:@"Library/Caches/JPMobileNetworkPersistentCache/fsCachedData"];
-    NSArray<NSString *> *cached = [fm contentsOfDirectoryAtPath:fsDir error:nil];
-    for (NSString *name in cached) {
-        NSString *fp = [fsDir stringByAppendingPathComponent:name];
-        NSDictionary *attrs = [fm attributesOfItemAtPath:fp error:nil];
-        if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
-
-        NSData *cdata = [NSData dataWithContentsOfFile:fp];
-        if (!cdata) continue;
-        NSData *needle = [@"BlockOSVersionsBelow" dataUsingEncoding:NSUTF8StringEncoding];
-        if ([cdata rangeOfData:needle options:0 range:NSMakeRange(0, cdata.length)].location == NSNotFound) continue;
-
-        unlockFile(fp, uid, gid);
-        NSMutableData *mdata = [cdata mutableCopy];
-        NSData *oldOS = [@"\"17.4\"" dataUsingEncoding:NSUTF8StringEncoding];
-        NSData *newOS = [@"\"16.0\"" dataUsingEncoding:NSUTF8StringEncoding];
-        NSRange r = NSMakeRange(0, mdata.length);
-        while (YES) {
-            NSRange found = [mdata rangeOfData:oldOS options:0 range:r];
-            if (found.location == NSNotFound) break;
-            [mdata replaceBytesInRange:found withBytes:newOS.bytes length:newOS.length];
-            NSUInteger next = found.location + newOS.length;
-            r = NSMakeRange(next, mdata.length - next);
-        }
-        NSData *oldVer = [@"\"4.784.99999\"" dataUsingEncoding:NSUTF8StringEncoding];
-        NSData *newVer = [@"\"1.000.00000\"" dataUsingEncoding:NSUTF8StringEncoding];
-        r = NSMakeRange(0, mdata.length);
-        while (YES) {
-            NSRange found = [mdata rangeOfData:oldVer options:0 range:r];
-            if (found.location == NSNotFound) break;
-            [mdata replaceBytesInRange:found withBytes:newVer.bytes length:newVer.length];
-            NSUInteger next = found.location + newVer.length;
-            r = NSMakeRange(next, mdata.length - next);
-        }
-        [mdata writeToFile:fp options:NSDataWritingAtomic error:nil];
-        lockFile(fp, uid, gid);
-        printf("Locked cached URL response %s (UF_IMMUTABLE)\n", [fp fileSystemRepresentation]);
-    }
-
-    return 0;
+    NSData *innerJSON = [NSJSONSerialization dataWithJSONObject:inner options:0 error:nil];
+    outer[@"dict"] = [innerJSON base64EncodedStringWithOptions:0];
+    NSData *outerJSON = [NSJSONSerialization dataWithJSONObject:outer options:0 error:nil];
+    return replaceAndLock(path, outerJSON);
 }
 
+#pragma mark - Cached responses
+
+// Rewrites whatever version is set, keeping the byte length the same by padding
+// with spaces after the closing quote. Returns nil if there is nothing to patch.
+static NSData *patchedResponse(NSData *original) {
+    // Latin-1 maps every byte to one character, so offsets match and nothing is lost.
+    NSString *text = [[NSString alloc] initWithData:original encoding:NSISOLatin1StringEncoding];
+    if (![text containsString:@"\"BlockOSVersionsBelow\""]) return nil;
+
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+        @"\"(?:Block|Nag)(OSVersionsBelow|VersionsAtOrBelow)\"\\s*:\\s*\"([^\"\\\\]+)\"" options:0 error:nil];
+    NSMutableData *result = [original mutableCopy];
+    for (NSTextCheckingResult *m in [re matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+        NSRange value = [m rangeAtIndex:2];
+        BOOL isOS = [[text substringWithRange:[m rangeAtIndex:1]] hasPrefix:@"OS"];
+        NSString *version = isOS ? @"16.0" : @"1.0.0";
+        if (version.length > value.length) version = @"0";
+        NSString *padded = [[version stringByAppendingString:@"\""]
+            stringByPaddingToLength:value.length + 1 withString:@" " startingAtIndex:0];
+        [result replaceBytesInRange:NSMakeRange(value.location, value.length + 1)
+                          withBytes:padded.UTF8String];
+    }
+    return result;
+}
+
+static NSArray<NSString *> *responsePaths(NSString *chaseDir) {
+    NSString *dir = [chaseDir stringByAppendingPathComponent:kResponseDir];
+    NSMutableArray *paths = [NSMutableArray array];
+    for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil]) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) [paths addObject:path];
+    }
+    return paths;
+}
+
+#pragma mark - Commands
+
+static int cmdLock(void) {
+    NSString *chaseDir = findChaseDataDir();
+    NSString *config = [chaseDir stringByAppendingPathComponent:kConfigPath];
+    if (!config || ![[NSFileManager defaultManager] fileExistsAtPath:config]) {
+        fprintf(stderr, "chase17fix: %s\n", chaseDir ? "Chase has not saved its settings yet. Open it once first." : "Chase is not installed.");
+        return kNotReady;
+    }
+
+    closeChase();
+    if (!patchConfig(config)) return kFailed;
+    printf("Locked %s\n", config.fileSystemRepresentation);
+
+    int result = kOK;
+    for (NSString *path in responsePaths(chaseDir)) {
+        NSData *original = [NSData dataWithContentsOfFile:path];
+        NSData *patched = original ? patchedResponse(original) : nil;
+        if (!patched || (isLocked(path) && [patched isEqualToData:original])) continue;
+        if (replaceAndLock(path, patched)) {
+            printf("Locked cached response %s\n", path.fileSystemRepresentation);
+        } else {
+            result = kFailed;
+        }
+    }
+    return result;
+}
+
+// Deletes the edited files rather than just unlocking them, so Chase downloads
+// fresh ones instead of trusting our edits (and their long CacheDuration).
 static int cmdUnlock(void) {
     NSString *chaseDir = findChaseDataDir();
     if (!chaseDir) {
-        fprintf(stderr, "chase17fix: com.chase data container not found.\n");
-        return 0;
+        printf("Chase is not installed; nothing to undo.\n");
+        return kOK;
     }
+    closeChase();
 
-    struct passwd *pw = getpwnam("mobile");
-    uid_t uid = pw ? pw->pw_uid : (uid_t)-1;
-    gid_t gid = pw ? pw->pw_gid : (gid_t)-1;
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *mcPath = [chaseDir stringByAppendingPathComponent:@"Library/Caches/MON/mobileConfig_Chase_Prod.json"];
-    if ([fm fileExistsAtPath:mcPath]) {
-        unlockFile(mcPath, uid, gid);
-        printf("Unlocked %s\n", [mcPath fileSystemRepresentation]);
-    }
-
-    NSString *fsDir = [chaseDir stringByAppendingPathComponent:@"Library/Caches/JPMobileNetworkPersistentCache/fsCachedData"];
-    NSArray<NSString *> *cached = [fm contentsOfDirectoryAtPath:fsDir error:nil];
-    for (NSString *name in cached) {
-        NSString *fp = [fsDir stringByAppendingPathComponent:name];
-        struct stat st;
-        if (stat([fp fileSystemRepresentation], &st) == 0 && (st.st_flags & UF_IMMUTABLE)) {
-            unlockFile(fp, uid, gid);
-            printf("Unlocked %s\n", [fp fileSystemRepresentation]);
+    NSString *config = [chaseDir stringByAppendingPathComponent:kConfigPath];
+    int result = kOK;
+    for (NSString *path in [@[config] arrayByAddingObjectsFromArray:responsePaths(chaseDir)]) {
+        // Only touch files we changed.
+        if (!isLocked(path) && !([path isEqualToString:config] && isConfigPatched(path))) continue;
+        if (!unlockFile(path)) {
+            result = kFailed;
+        } else if (unlink(path.fileSystemRepresentation) != 0) {
+            reportErrno("unlink", path);
+            result = kFailed;
+        } else {
+            printf("Removed %s\n", path.fileSystemRepresentation);
         }
     }
-    return 0;
+    return result;
+}
+
+static int cmdStatus(void) {
+    NSString *chaseDir = findChaseDataDir();
+    NSString *config = [chaseDir stringByAppendingPathComponent:kConfigPath];
+    BOOL exists = config && [[NSFileManager defaultManager] fileExistsAtPath:config];
+    BOOL patched = exists && isConfigPatched(config);
+    BOOL locked = exists && isLocked(config);
+
+    printf("Chase data: %s\n", chaseDir ? "found" : "not found");
+    printf("Config:     %s\n", exists ? "found" : "not found (open Chase once)");
+    printf("Patched:    %s\n", patched ? "yes" : "no");
+    printf("Locked:     %s\n", locked ? "yes" : "no");
+    if (patched && locked) return kOK;
+    return exists ? kFailed : kNotReady;
 }
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc < 2) {
-            fprintf(stderr, "Usage: chase17fix <lock|unlock>\n");
-            return 2;
-        }
-        if (strcmp(argv[1], "lock") == 0) {
-            return cmdLock();
-        }
-        if (strcmp(argv[1], "unlock") == 0) {
-            return cmdUnlock();
-        }
-        fprintf(stderr, "Unknown command: %s\nUsage: chase17fix <lock|unlock>\n", argv[1]);
-        return 2;
+        const char *cmd = argc == 2 ? argv[1] : "";
+        if (strcmp(cmd, "lock") == 0) return cmdLock();
+        if (strcmp(cmd, "unlock") == 0) return cmdUnlock();
+        if (strcmp(cmd, "status") == 0) return cmdStatus();
+        fprintf(stderr, "Usage: chase17fix <lock|unlock|status>\n");
+        return kUsage;
     }
 }
